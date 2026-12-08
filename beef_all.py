@@ -18,10 +18,13 @@ import traceback
 import requests
 import xml.etree.ElementTree as ET
 import xlsxwriter
-from openpyxl.styles import PatternFill
+from openpyxl.styles import PatternFill, Font
 
 # 구글 드라이브 업로드용 (OAuth 방식)
 import json
+
+# 금천미트 가격을 수집하지 못해 추정한 값의 글자색 (엑셀)
+ESTIMATE_FONT_COLOR = "0000FF"
 from google.oauth2.credentials import Credentials
 from google.auth.transport.requests import Request
 from googleapiclient.discovery import build
@@ -863,6 +866,14 @@ class BeefCompleteScraper:
                     # 1. 원본 형태 (All_Data) - 모든 데이터를 행으로 나열
                     df_sorted.to_excel(writer, sheet_name='All_Data', index=False)
 
+                    # 추정 처리된 금천미트 가격 칸은 파란 글자로 표시
+                    if 'price_note' in df_sorted.columns and '가격' in df_sorted.columns:
+                        ws_all = writer.sheets['All_Data']
+                        price_col = list(df_sorted.columns).index('가격') + 1
+                        for ri, note in enumerate(df_sorted['price_note'].tolist(), start=2):
+                            if isinstance(note, str) and '추정' in note:
+                                ws_all.cell(row=ri, column=price_col).font = Font(color=ESTIMATE_FONT_COLOR)
+
                     # 2. Pivot 형태 - 부위를 행으로, 등급을 열로
                     # 부분육 시장가만 pivot 테이블 생성
                     if self.market_wholesale_data:
@@ -897,7 +908,9 @@ class BeefCompleteScraper:
                                 part_to_row = {p: ri + 2 for ri, p in enumerate(pivot_df.index)}
                                 for (est_part, est_grade) in self.price_estimates:
                                     if est_part in part_to_row and est_grade in grade_to_col:
-                                        ws.cell(row=part_to_row[est_part], column=grade_to_col[est_grade]).fill = yellow_fill
+                                        est_cell = ws.cell(row=part_to_row[est_part], column=grade_to_col[est_grade])
+                                        est_cell.fill = yellow_fill
+                                        est_cell.font = Font(color=ESTIMATE_FONT_COLOR)
 
             market_count = len(self.market_wholesale_data) if self.market_wholesale_data else 0
             auction_count = len(self.auction_data) if self.auction_data else 0
@@ -1168,6 +1181,12 @@ class MarginCalculatorCompare:
         else:
             self.market_pivot = pd.DataFrame()
 
+        # 수집기가 추정 처리한 (부위, 등급) 목록 - 엑셀에서 파란 글자로 표시
+        self.estimated_keys = set()
+        if not self.market_data.empty and 'price_note' in self.market_data.columns:
+            est_rows = self.market_data[self.market_data['price_note'].astype(str).str.contains('추정', na=False)]
+            self.estimated_keys = {(str(r['부위']), str(r['등급'])) for _, r in est_rows.iterrows()}
+
         # 중량 데이터 처리
         grade_cols = {"1++":"1++등급","1+":"1+등급","1":"1등급.1","2":"2등급"}
 
@@ -1276,6 +1295,17 @@ class MarginCalculatorCompare:
 
         return np.nan
 
+    def is_estimated_price(self, part, grade, is_bone=False):
+        """금천미트 가격이 수집되지 않아 추정/대체한 값인지 여부"""
+        part_mapping = {'우둔': '우둔살', '양지': '양지머리외', '앞다리': '앞다리살', '업진살': '업진살'}
+        market_part = part if is_bone else part_mapping.get(part, part)
+        lookup_grade = "1" if is_bone else grade
+        if (self.market_pivot.empty or market_part not in self.market_pivot.index
+                or lookup_grade not in self.market_pivot.columns
+                or pd.isna(self.market_pivot.loc[market_part, lookup_grade])):
+            return True  # 해당 등급 가격 없음 → 다른 등급/고정가로 대체
+        return (str(market_part), str(lookup_grade)) in getattr(self, 'estimated_keys', set())
+
     def compute_compare_table(self, grade):
         """등급별 적수원가/마진 비교 계산 (기존 방식 + 새로운 방식)"""
         # 경락가 확인
@@ -1361,16 +1391,16 @@ class MarginCalculatorCompare:
         df["경락가_적수원가(원/kg)"] = df["적수합계(원)"] / df["중량(kg)"]
 
         # 현재 마진율 계산 (경락가 기반)
-        df["경락가_현재마진율(%)"] = np.round(((df["시장가격(원/kg)"] - df["경락가_적수원가(원/kg)"]) / df["경락가_적수원가(원/kg)"]) * 100, 1)
+        df["경락가_현재마진율(%)"] = np.round(((df["시장가격(원/kg)"] - df["경락가_적수원가(원/kg)"]) / df["시장가격(원/kg)"]) * 100, 1)  # 판매가 기준 마진율
 
         # 경락가 기반 마진별 판매가
         for margin in self.margins:
-            df[f"경락가_{int(margin*100)}%마진"] = np.round(df["경락가_적수원가(원/kg)"] * (1 + margin), 0).astype(int)
+            df[f"경락가_{int(margin*100)}%마진"] = np.round(df["경락가_적수원가(원/kg)"] / (1 - margin), 0).astype(int)  # 판매가 기준 마진
 
         # === 금천미트 10% 마진 방식 (신규) ===
         # 시장가격을 10% 마진이 포함된 가격으로 간주하고 원가 역산
         df["금천10%_시장가격(원/kg)"] = df["시장가격(원/kg)"]  # 경락가 기반과 동일한 시장가격 사용
-        df["금천10%_적수원가(원/kg)"] = df["금천10%_시장가격(원/kg)"] / 1.10  # 10% 마진 역산
+        df["금천10%_적수원가(원/kg)"] = df["금천10%_시장가격(원/kg)"] * 0.90  # 판매가 기준 10% 마진 역산 (정산서와 동일)
         df["금천10%_적수합계(원)"] = df["금천10%_적수원가(원/kg)"] * df["중량(kg)"]
 
         # 적수비 계산
@@ -1383,12 +1413,15 @@ class MarginCalculatorCompare:
 
         # 금천10% 마진별 가격 계산
         for margin in self.margins:
-            margin_price = df["금천10%_적수원가(원/kg)"] * (1 + margin)
+            margin_price = df["금천10%_적수원가(원/kg)"] / (1 - margin)  # 판매가 기준 마진
             df[f"금천10%_{int(margin*100)}%마진"] = np.round(margin_price, 0).astype(int)
 
         # 적수원가 차이 계산
         df["적수원가_차이(원/kg)"] = df["경락가_적수원가(원/kg)"] - df["금천10%_적수원가(원/kg)"]
         df["적수원가_차이율(%)"] = np.round(((df["경락가_적수원가(원/kg)"] - df["금천10%_적수원가(원/kg)"]) / df["금천10%_적수원가(원/kg)"]) * 100, 1)
+
+        # 금천미트 가격 추정 여부 (엑셀 파란 글자 표시용)
+        df["가격추정"] = [self.is_estimated_price(p, grade, p in bone_part_names) for p in df["부위"]]
 
         # 메타정보 추가
         df["등급"] = grade
@@ -1406,7 +1439,7 @@ class MarginCalculatorCompare:
                 "적수원가_차이(원/kg)", "적수원가_차이율(%)",
                 "시장가치(원)", "적수비", "적수합계(원)",
                 "금천10%_시장가치(원)", "금천10%_적수비", "금천10%_적수합계(원)",
-                "경락가(원/kg)", "냉도체중(kg)", "부대비용(원)", "총원가(원)"])
+                "경락가(원/kg)", "냉도체중(kg)", "부대비용(원)", "총원가(원)", "가격추정"])
 
         return df[cols]
 
@@ -1653,8 +1686,8 @@ class MarginCalculatorCompare:
                     </div>
                     <div style='flex:1;background:#a8e6cf;padding:10px;border-radius:5px'>
                         <strong>🔸 금천미트 10% 할증</strong><br/>
-                        금천미트 시장가격 × 1.10<br/>
-                        할증 가격 기준 적수비 적용 → 적수원가 계산
+                        시장가격을 판매가 기준 10% 마진으로 가정<br/>
+                        적수원가 = 시장가격 × 0.90, 마진가 = 원가 ÷ (1 − 마진)
                     </div>
                 </div>
             </div>
@@ -1683,6 +1716,8 @@ class MarginCalculatorCompare:
         fmt_number = wb.add_format({'border': 1, 'num_format': '#,##0'})
         fmt_decimal = wb.add_format({'border': 1, 'num_format': '#,##0.00'})
         fmt_percent = wb.add_format({'border': 1, 'num_format': '0.0'})
+        fmt_number_est = wb.add_format({'border': 1, 'num_format': '#,##0', 'font_color': '#' + ESTIMATE_FONT_COLOR})
+        fmt_legend = wb.add_format({'font_color': '#' + ESTIMATE_FONT_COLOR, 'italic': True})
 
         # 방식별 색상
         fmt_original = wb.add_format({'border': 1, 'num_format': '#,##0', 'bg_color': '#ffeaa7'})
@@ -1722,6 +1757,8 @@ class MarginCalculatorCompare:
             ws.write(2, 3, df['총원가(원)'].iloc[0], fmt_number)
             ws.write(2, 4, "부위합계(kg)", fmt_header)
             ws.write(2, 5, total_weight, fmt_decimal)
+            if df.get('가격추정', pd.Series(dtype=bool)).any():
+                ws.write(3, 0, "※ 파란 글자 시장가격 = 금천미트 가격 미수집으로 추정한 값", fmt_legend)
 
             # 테이블 헤더 (2행 구조)
             # 1행: 그룹 헤더
@@ -1754,7 +1791,8 @@ class MarginCalculatorCompare:
             for i, (_, row) in enumerate(df.iterrows(), start=6):
                 ws.write(i, 0, row['부위'], fmt_text)
                 ws.write(i, 1, float(row['중량(kg)']), fmt_decimal)
-                ws.write(i, 2, float(row['시장가격(원/kg)']), fmt_number)
+                price_fmt = fmt_number_est if row.get('가격추정', False) else fmt_number
+                ws.write(i, 2, float(row['시장가격(원/kg)']), price_fmt)
 
                 # 경락가 기반
                 ws.write(i, 3, float(row['경락가_적수원가(원/kg)']), fmt_original)
