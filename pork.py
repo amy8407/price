@@ -781,16 +781,16 @@ class PorkMarginCalculatorCompare:
         df["적수비"] = df["시장가치(원)"] / virtual_total if virtual_total > 0 else 0.0
         df["적수합계(원)"] = total_cost * df["적수비"]
         df["경락가_적수원가(원/kg)"] = df["적수합계(원)"] / df["중량(kg)"]
-        df["경락가_현재마진율(%)"] = np.round(((df["시장가격(원/kg)"] - df["경락가_적수원가(원/kg)"]) / df["경락가_적수원가(원/kg)"]) * 100, 1)
+        df["경락가_현재마진율(%)"] = np.round(((df["시장가격(원/kg)"] - df["경락가_적수원가(원/kg)"]) / df["시장가격(원/kg)"]) * 100, 1)  # 판매가 기준 마진율
         for margin in self.margins:
-            df[f"경락가_{int(margin*100)}%마진"] = np.round(df["경락가_적수원가(원/kg)"] * (1 + margin), 0).astype(int)
+            df[f"경락가_{int(margin*100)}%마진"] = np.round(df["경락가_적수원가(원/kg)"] / (1 - margin), 0).astype(int)  # 판매가 기준 마진
 
         # === 금천미트 10% 할증 방식 (시장가격을 10% 마진으로 가정하고 역산) ===
         df["금천10%_시장가격(원/kg)"] = df["시장가격(원/kg)"]
-        df["금천10%_적수원가(원/kg)"] = df["금천10%_시장가격(원/kg)"] / 1.10
+        df["금천10%_적수원가(원/kg)"] = df["금천10%_시장가격(원/kg)"] * 0.90  # 판매가 기준 10% 마진 역산 (정산서와 동일)
         df["금천10%_현재마진율(%)"] = 10.0
         for margin in self.margins:
-            margin_price = df["금천10%_적수원가(원/kg)"] * (1 + margin)
+            margin_price = df["금천10%_적수원가(원/kg)"] / (1 - margin)  # 판매가 기준 마진
             df[f"금천10%_{int(margin*100)}%마진"] = np.round(margin_price, 0).astype(int)
 
         df["적수원가_차이(원/kg)"] = df["경락가_적수원가(원/kg)"] - df["금천10%_적수원가(원/kg)"]
@@ -945,7 +945,7 @@ class PorkMarginCalculatorCompare:
                     <div style='flex:1;background:#a8e6cf;padding:10px;border-radius:5px'>
                         <strong>🔸 금천미트 10% 할증</strong><br/>
                         시장가격을 10% 마진으로 가정<br/>
-                        적수원가 = 시장가격 ÷ 1.10
+                        적수원가 = 시장가격 × 0.90, 마진가 = 원가 ÷ (1 − 마진)
                     </div>
                 </div>
             </div>
