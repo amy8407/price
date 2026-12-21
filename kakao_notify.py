@@ -168,6 +168,22 @@ def upload_html_as_doc(svc, html_path, title):
     return f.get("webViewLink") or f"https://docs.google.com/document/d/{f['id']}/edit"
 
 
+def download_latest_results(svc):
+    """다시 보내기용: 드라이브 폴더에서 가장 최근 돼지/한우 결과 HTML을 받아옵니다."""
+    for _label, _env, pattern in RESULTS:
+        prefix = pattern.split("*")[0]
+        q = f"name contains '{prefix}' and trashed = false"
+        if FOLDER_ID:
+            q += f" and '{FOLDER_ID}' in parents"
+        res = svc.files().list(q=q, fields="files(id,name)", orderBy="createdTime desc", pageSize=20).execute()
+        files = [f for f in res.get("files", []) if f["name"].endswith(".html")]
+        if files:
+            data = svc.files().get_media(fileId=files[0]["id"]).execute()
+            with open(files[0]["name"], "wb") as fp:
+                fp.write(data)
+            print(f"[카톡] 다시 보내기: {files[0]['name']} 받음")
+
+
 def collect_results(svc, now):
     lines, buttons = [], []
     for label, outcome_env, pattern in RESULTS:
@@ -182,7 +198,13 @@ def collect_results(svc, now):
         link = None
         if svc:
             try:
-                link = upload_html_as_doc(svc, files[-1], f"{label} 결과 {now:%Y-%m-%d}")
+                title_date = f"{now:%Y-%m-%d}"
+                if os.environ.get("KAKAO_RESEND"):
+                    import re
+                    m = re.search(r"_(\d{4})(\d{2})(\d{2})_", files[-1])
+                    if m:
+                        title_date = f"{m.group(1)}-{m.group(2)}-{m.group(3)} 수집분"
+                link = upload_html_as_doc(svc, files[-1], f"{label} 결과 {title_date}")
             except Exception as e:
                 print(f"[카톡] {label} 문서 변환 실패: {e}")
         lines.append(f"{label}: 완료")
@@ -232,6 +254,10 @@ def main():
     if os.environ.get("KAKAO_TEST"):
         text = f"[축산 가격 수집] 알림 테스트\n{now:%m/%d}({day}) {now:%H:%M}\n\n카톡 알림 연결이 정상이에요."
         buttons = []
+    elif os.environ.get("KAKAO_RESEND") and svc:
+        download_latest_results(svc)
+        lines, buttons = collect_results(svc, now)
+        text = "\n".join([f"[축산 가격 수집] 다시 보내기 {now:%m/%d}({day})", ""] + lines)
     else:
         lines, buttons = collect_results(svc, now)
         text = "\n".join([f"[축산 가격 수집] {now:%m/%d}({day})", ""] + lines)
