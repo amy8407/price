@@ -9,6 +9,8 @@ import glob
 import io
 import json
 import os
+import sys
+import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -31,16 +33,27 @@ def post_form(url, data, headers=None):
     req.add_header("Content-Type", "application/x-www-form-urlencoded;charset=utf-8")
     for k, v in (headers or {}).items():
         req.add_header(k, v)
-    try:
-        with urllib.request.urlopen(req, timeout=20) as r:
-            return json.loads(r.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
+    # 카카오 서버 연결이 가끔 끊기거나 늦어서(timed out), 네트워크 오류면 몇 번 다시 시도합니다.
+    # (토큰이 틀렸다는 등 카카오가 정상적으로 거절한 응답은 다시 시도하지 않음)
+    waits = [10, 30, 60, 120]
+    for attempt in range(len(waits) + 1):
         try:
-            return json.loads(e.read().decode("utf-8"))
-        except Exception:
-            return {"error": str(e)}
-    except Exception as e:
-        return {"error": str(e)}
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            if e.code >= 500 and attempt < len(waits):
+                err = f"HTTP {e.code}"
+            else:
+                try:
+                    return json.loads(e.read().decode("utf-8"))
+                except Exception:
+                    return {"error": str(e)}
+        except Exception as e:
+            err = str(e)
+            if attempt >= len(waits):
+                return {"error": err}
+        print(f"[카톡] 연결 오류({err}) - {waits[attempt]}초 뒤 다시 시도 ({attempt + 1}/{len(waits)})")
+        time.sleep(waits[attempt])
 
 
 def refresh_access_token(refresh_token):
@@ -198,8 +211,9 @@ def send(access_token, text, buttons):
     )
     if res.get("result_code") == 0:
         print("[카톡] 전송 완료")
-    else:
-        print(f"[카톡] 전송 실패: {res}")
+        return True
+    print(f"[카톡] 전송 실패: {res}")
+    return False
 
 
 def main():
@@ -209,8 +223,9 @@ def main():
     svc = drive_service()
     token = get_access_token(svc)
     if not token:
-        print("[카톡] 토큰을 받지 못했습니다. refresh 토큰을 새로 발급해 주세요.")
-        return
+        print("[카톡] 토큰을 받지 못했습니다. 위 오류가 timed out 이면 카카오 서버 연결 문제, "
+              "invalid_grant 이면 refresh 토큰을 새로 발급해야 합니다.")
+        sys.exit(1)  # 실패를 GitHub 실행 기록에 빨간불로 표시
 
     now = datetime.now(KST)
     day = "월화수목금토일"[now.weekday()]
@@ -221,7 +236,8 @@ def main():
         lines, buttons = collect_results(svc, now)
         text = "\n".join([f"[축산 가격 수집] {now:%m/%d}({day})", ""] + lines)
     print(text)
-    send(token, text, buttons)
+    if not send(token, text, buttons):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

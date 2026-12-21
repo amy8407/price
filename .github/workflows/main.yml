@@ -3,10 +3,45 @@ name: 축산 가격 수집 (돼지 + 한우)
 on:
   workflow_dispatch:
   schedule:
-    - cron: '0 8 * * 2'  # 매주 화요일 오후 5시(KST) = 화요일 UTC 08:00
+    # GitHub 예약 실행은 몇 시간씩 늦거나 아예 빠지는 일이 있어서, 백업 시간을 여러 개 둡니다.
+    # 정각은 전 세계 예약이 몰려 더 늦어지므로 7분에 맞춥니다.
+    # 이미 30시간 안에 성공한 실행이 있으면 백업은 수집하지 않고 바로 끝납니다.
+    - cron: '7 8 * * 2'   # 화요일 오후 5시 7분(KST) - 기본
+    - cron: '7 11 * * 2'  # 화요일 오후 8시 7분(KST) - 백업 1
+    - cron: '7 23 * * 2'  # 수요일 오전 8시 7분(KST) - 백업 2
+
+# 기본·백업 실행이 겹치면 동시에 돌지 않고 앞의 것이 끝날 때까지 기다립니다.
+concurrency:
+  group: price-collect
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      skip: ${{ steps.check.outputs.skip }}
+    steps:
+      - name: 최근에 이미 성공했는지 확인
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "직접 실행 - 확인 없이 진행"; echo "skip=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          since=$(date -u -d '30 hours ago' +%Y-%m-%dT%H:%M:%SZ)
+          n=$(gh run list -R "${{ github.repository }}" -w main.yml --status success \
+                --created ">=$since" --json databaseId -q 'length')
+          echo "30시간 안 성공 실행: $n 건"
+          if [ "$n" -gt 0 ]; then echo "skip=true" >> "$GITHUB_OUTPUT"; else echo "skip=false" >> "$GITHUB_OUTPUT"; fi
+
   build:
+    needs: check
+    if: needs.check.outputs.skip != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
